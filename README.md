@@ -11,10 +11,19 @@ scripts/validate.sh     # no credentials needed
 tflint --init && tflint --recursive
 ```
 
+## State
+
+State is kept in Google Cloud Storage, away from Cloudflare, in one private bucket per
+environment. State can contain secrets, so limit who can read the buckets. This script creates
+them, and corrects any setting that has drifted when run again:
+
+```sh
+scripts/setup-state.sh <project-id> [billing-account-id]
+terraform -chdir=envs/staging init -backend-config=backend.hcl
+```
+
 ## Not decided yet
 
-- **State backend.** Options are a Cloudflare R2 bucket (S3-compatible) or HCP Terraform's
-  free tier. Until one is chosen, nothing should be applied.
 - **Stripe.** Products and prices currently live in `cc-demo`'s Terraform. They move here
   when Subs replaces the Payment Links.
 - DNS, WAF rules, Queues and R2 buckets are added as the API needs them.

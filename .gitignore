@@ -7,3 +7,5 @@
 *.tfvars
 !example.tfvars
 crash.log
+backend.hcl
+*.tfplan

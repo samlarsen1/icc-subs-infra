@@ -8,8 +8,9 @@ terraform {
     }
   }
 
-  # State backend is not chosen yet (see README). Until it is, do not apply from a laptop
-  # and CI: state would diverge.
+  # Private Google Cloud Storage bucket, created by scripts/setup-state.sh. The bucket name
+  # comes from backend.hcl, which is not committed.
+  backend "gcs" {}
 }
 
 # The API token comes from the CLOUDFLARE_API_TOKEN environment variable.
