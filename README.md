@@ -4,7 +4,7 @@ Subs infrastructure: Terraform for Cloudflare, for Ickleford Cricket Club's paym
 The plan and standards are in [icc-subs-hq](https://github.com/samlarsen1/icc-subs-hq).
 
 Status: scaffold. One module that creates the D1 database, and a root for each of staging and
-production. Nothing has been applied.
+production. Staging was applied on 2026-12-26. Production has not been applied.
 
 ```sh
 scripts/validate.sh     # no credentials needed
