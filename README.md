@@ -22,8 +22,17 @@ scripts/setup-state.sh <project-id> [billing-account-id]
 terraform -chdir=envs/staging init -backend-config=backend.hcl
 ```
 
+## Backups
+
+`icc-subs-api` copies the database to `backups/` in the same bucket every night. The script above
+also sets that up: which workflow may add files there, and deleting them after 14 days. It prints
+the two values to add to GitHub. `BACKUPS.md` in `icc-subs-api` explains restoring one.
+
+A deleted file can be brought back for 7 days. That also applies to state, whose older versions
+are kept as well.
+
 ## Not decided yet
 
 - **Stripe.** Products and prices currently live in `cc-demo`'s Terraform. They move here
   when Subs replaces the Payment Links.
-- DNS, WAF rules, Queues and R2 buckets are added as the API needs them.
+- DNS, WAF rules and Queues are added as the API needs them.
