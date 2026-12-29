@@ -31,8 +31,12 @@ the two values to add to GitHub. `BACKUPS.md` in `icc-subs-api` explains restori
 A deleted file can be brought back for 7 days. That also applies to state, whose older versions
 are kept as well.
 
+## Stripe
+
+Nothing in Stripe is managed here. The API creates each payment page from the session's own price,
+so training sessions need no Stripe products. The winter nets products in the club's Stripe account
+came from the older `cc-demo` project. Subs does not use them, and they do not move here.
+
 ## Not decided yet
 
-- **Stripe.** Products and prices currently live in `cc-demo`'s Terraform. They move here
-  when Subs replaces the Payment Links.
 - DNS, WAF rules and Queues are added as the API needs them.
