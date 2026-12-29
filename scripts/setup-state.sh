@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Declares the Google Cloud project and buckets that hold Terraform state.
+# Declares the Google Cloud project and buckets that hold Terraform state and database backups.
 #
 # Usage: scripts/setup-state.sh <project-id> [billing-account-id]
 #
@@ -10,11 +10,28 @@
 # Declares one private, versioned bucket per environment, and the matching
 # envs/<environment>/backend.hcl, which git ignores. State can contain secrets, so any
 # access to the buckets that is not declared here is removed.
+#
+# Each bucket also holds the nightly copies of that environment's database, under backups/, which
+# are deleted after two weeks. The backup workflow in icc-subs-api proves who it is with GitHub's
+# own identity, so there is no Google key to store or leak. All it can do is add a file there.
 set -euo pipefail
 
 location="EUROPE-WEST2"
-soft_delete_seconds=2592000 # 30 days
+# How long Google can bring back a deleted file. It is the shortest allowed, because it is added to
+# the life of every backup. Older versions of the state are kept by versioning, not by this.
+soft_delete_seconds=604800 # 7 days
+backup_days=14
 environments=(staging production)
+
+# icc-subs-api on GitHub. The number stays the same if the repo is renamed, and is never reused.
+backup_repo_id=1504600764
+# The GitHub environment each backup runs in. The live site's deploys will need an approval, and a
+# nightly backup cannot wait for one, so it has an environment of its own.
+declare -A backup_environments=([staging]=staging [production]=production-backup)
+pool="github"
+provider="github-actions"
+provider_condition="assertion.repository_id=='$backup_repo_id' && assertion.ref=='refs/heads/main'"
+provider_job="assertion.repository_id + ':' + assertion.environment"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 die() {
@@ -48,9 +65,9 @@ billing_linked() {
   [[ "$(gcloud billing projects describe "$project" --format='value(billingEnabled)' 2>/dev/null)" == "True" ]]
 }
 
-storage_enabled() {
+service_enabled() {
   [[ -n "$(gcloud services list --enabled --project="$project" \
-    --filter='config.name=storage.googleapis.com' --format='value(config.name)' 2>/dev/null)" ]]
+    --filter="config.name=$1" --format='value(config.name)' 2>/dev/null)" ]]
 }
 
 bucket_field() { gcloud storage buckets describe "gs://$1" --format="value($2)"; }
@@ -58,6 +75,21 @@ bucket_field() { gcloud storage buckets describe "gs://$1" --format="value($2)";
 # Prints "role,member" for each member of the IAM policy read by the given command.
 policy_members() {
   "$@" --flatten='bindings[].members' --format='csv[no-heading](bindings.role,bindings.members)'
+}
+
+# The same for a bucket, separated by tabs, with the condition on each grant.
+bucket_members() {
+  gcloud storage buckets get-iam-policy "gs://$1" --flatten='bindings[].members' \
+    --format='value(bindings.role,bindings.members,bindings.condition.expression)'
+}
+
+pool_path() {
+  echo "projects/$(gcloud projects describe "$project" --format='value(projectNumber)')/locations/global/workloadIdentityPools/$pool"
+}
+
+lifecycle_rules() {
+  printf '{"rule":[{"action":{"type":"Delete"},"condition":{"age":%s,"matchesPrefix":["backups/"]}}]}' \
+    "$backup_days"
 }
 
 backend_config() { printf 'bucket = "%s"\nprefix = "terraform/state"\n' "$1"; }
@@ -83,6 +115,19 @@ create_project() {
 
 link_billing() { gcloud billing projects link "$project" --billing-account="$billing"; }
 
+set_lifecycle() {
+  gcloud storage buckets update "gs://$1" --lifecycle-file=<(printf '{"lifecycle":%s}' "$(lifecycle_rules)")
+}
+
+# provider_command <create-oidc|update-oidc>
+provider_command() {
+  gcloud iam workload-identity-pools providers "$1" "$provider" --project="$project" \
+    --location=global --workload-identity-pool="$pool" \
+    --issuer-uri="https://token.actions.githubusercontent.com" \
+    --attribute-mapping="google.subject=assertion.sub,attribute.job=$provider_job" \
+    --attribute-condition="$provider_condition"
+}
+
 write_backend_config() { backend_config "$2" >"$1"; }
 
 # setting <bucket> <field> <declared value> <flag>
@@ -94,33 +139,80 @@ setting() {
 }
 
 converge_access() {
-  local bucket="$1" members role member mine=false
-  local own_role="roles/storage.objectUser"
-  members="$(policy_members gcloud storage buckets get-iam-policy "gs://$bucket")"
+  local bucket="$1" env="$2" members role member condition
+  local tab=$'\t' own_role="roles/storage.objectUser" backup_role="roles/storage.objectCreator"
+  local backup_member backup_condition granted=false regrant=false
+  members="$(bucket_members "$bucket")"
+  backup_condition="resource.name.startsWith('projects/_/buckets/$bucket/objects/backups/')"
+  backup_member=""
+  if [[ -n "$pool_name" ]]; then
+    backup_member="principalSet://iam.googleapis.com/$pool_name/attribute.job/$backup_repo_id:${backup_environments[$env]}"
+  fi
 
   # Grant before removing, so a failure part way cannot lock this account out.
-  grep -Fxq "$own_role,$me" <<<"$members" && mine=true
-  [[ "$mine" == true ]] ||
+  while IFS=$tab read -r role member condition; do
+    [[ "$role$tab$member$tab$condition" == "$own_role$tab$me$tab" ]] && break
+  done <<<"$members"
+  [[ "$role" == "$own_role" && "$member" == "$me" && -z "$condition" ]] ||
     change "gs://$bucket: grant $own_role to $me" \
       gcloud storage buckets add-iam-policy-binding "gs://$bucket" \
       --member="$me" --role="$own_role" --condition=None
 
-  while IFS=, read -r role member; do
-    case "$role,$member" in
-      , | "$own_role,$me") ;;
-      "roles/storage.legacyBucketOwner,projectOwner:$project") ;;
-      "roles/storage.legacyObjectOwner,projectOwner:$project") ;;
+  while IFS=$tab read -r role member condition; do
+    case "$role$tab$member$tab$condition" in
+      "$tab$tab" | "$own_role$tab$me$tab") ;;
+      "$backup_role$tab$backup_member$tab$backup_condition") granted=true ;;
+      "roles/storage.legacyBucketOwner${tab}projectOwner:$project$tab") ;;
+      "roles/storage.legacyObjectOwner${tab}projectOwner:$project$tab") ;;
       *)
         change "gs://$bucket: remove $role from $member" \
           gcloud storage buckets remove-iam-policy-binding "gs://$bucket" \
           --member="$member" --role="$role" --all
+        # That takes away every grant of this role to this member, so give back the declared one.
+        [[ "$role,$member" != "$backup_role,$backup_member" ]] || regrant=true
         ;;
     esac
   done < <(sort -u <<<"$members")
+
+  [[ "$granted" == true && "$regrant" == false ]] ||
+    change "gs://$bucket: let the backup in '${backup_environments[$env]}' add files under backups/" \
+      gcloud storage buckets add-iam-policy-binding "gs://$bucket" \
+      --member="$backup_member" --role="$backup_role" \
+      --condition="title=backups-only,expression=$backup_condition"
+}
+
+converge_identity() {
+  local settings
+  pool_name=""
+  if ! service_enabled iam.googleapis.com || ! service_enabled sts.googleapis.com; then
+    change "project $project: turn on sign-in for GitHub workflows" \
+      gcloud services enable iam.googleapis.com sts.googleapis.com --project="$project"
+  fi
+  if [[ "$mode" == plan ]] && ! service_enabled iam.googleapis.com; then
+    change "project $project: trust the backup workflow in icc-subs-api, on main only" true
+    return 0
+  fi
+  if ! gcloud iam workload-identity-pools describe "$pool" --project="$project" \
+    --location=global >/dev/null 2>&1; then
+    change "project $project: add a place for GitHub identities" \
+      gcloud iam workload-identity-pools create "$pool" --project="$project" --location=global \
+      --display-name="GitHub Actions"
+    [[ "$mode" == apply ]] || return 0
+  fi
+  if ! settings="$(gcloud iam workload-identity-pools providers describe "$provider" \
+    --project="$project" --location=global --workload-identity-pool="$pool" --format=json 2>/dev/null)"; then
+    change "project $project: trust the backup workflow in icc-subs-api, on main only" \
+      provider_command create-oidc
+  elif ! grep -Fq "\"attributeCondition\": \"$provider_condition\"" <<<"$settings" ||
+    ! grep -Fq "\"attribute.job\": \"$provider_job\"" <<<"$settings" ||
+    ! grep -Fq '"issuerUri": "https://token.actions.githubusercontent.com"' <<<"$settings"; then
+    change "project $project: correct which workflow is trusted" provider_command update-oidc
+  fi
+  pool_name="$(pool_path)"
 }
 
 converge_bucket() {
-  local bucket="$1" actual
+  local bucket="$1" env="$2" actual
   if ! grep -Fxq "$bucket" <<<"$buckets"; then
     change "gs://$bucket: create in $location, private to $account" \
       gcloud storage buckets create "gs://$bucket" --project="$project" --location="$location" \
@@ -136,7 +228,11 @@ converge_bucket() {
   setting "$bucket" versioning_enabled True --versioning
   setting "$bucket" soft_delete_policy.retentionDurationSeconds "$soft_delete_seconds" \
     "--soft-delete-duration=${soft_delete_seconds}s"
-  converge_access "$bucket"
+  actual="$(gcloud storage buckets describe "gs://$bucket" --format='json(lifecycle_config)' | tr -d ' \n')"
+  [[ "$actual" == "{\"lifecycle_config\":$(lifecycle_rules)}" ]] ||
+    change "gs://$bucket: delete files under backups/ after $backup_days days, and nothing else" \
+      set_lifecycle "$bucket"
+  converge_access "$bucket" "$env"
 }
 
 converge() {
@@ -144,7 +240,7 @@ converge() {
   changes=0
   project_exists || change "project $project: create" create_project
   billing_linked || change "project $project: link billing account $billing" link_billing
-  if storage_enabled; then
+  if service_enabled storage.googleapis.com; then
     buckets="$(gcloud storage buckets list --project="$project" --format='value(name)')"
   else
     change "project $project: turn on Cloud Storage" \
@@ -152,8 +248,9 @@ converge() {
     [[ "$mode" == plan ]] ||
       buckets="$(gcloud storage buckets list --project="$project" --format='value(name)')"
   fi
+  converge_identity
   for env in "${environments[@]}"; do
-    converge_bucket "$project-$env"
+    converge_bucket "$project-$env" "$env"
     file="$root/envs/$env/backend.hcl"
     [[ -f "$file" && "$(<"$file")" == "$(backend_config "$project-$env")" ]] ||
       change "envs/$env/backend.hcl: write" write_backend_config "$file" "$project-$env"
@@ -215,4 +312,12 @@ echo
 echo "Connect each environment to its bucket, if you have not already, with:"
 for env in "${environments[@]}"; do
   echo "  terraform -chdir=envs/$env init -backend-config=backend.hcl"
+done
+
+echo
+echo "For the nightly backup, add these secrets to icc-subs-api on GitHub, in the environment named:"
+for env in "${environments[@]}"; do
+  echo "  ${backup_environments[$env]}"
+  echo "    BACKUP_BUCKET                      $project-$env"
+  echo "    GOOGLE_WORKLOAD_IDENTITY_PROVIDER  $pool_name/providers/$provider"
 done

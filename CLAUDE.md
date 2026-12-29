@@ -14,5 +14,6 @@ Terraform for Subs on Cloudflare. Plan and standards: `../icc-subs-hq/PLAN.md`.
   environment variables (`CLOUDFLARE_API_TOKEN`, `TF_VAR_cloudflare_account_id`).
 - Pin provider versions. Commit `.terraform.lock.hcl`.
 - Every variable and output has a description.
-- Stripe products and prices already exist in the club's Stripe account, created by the
-  older `cc-demo` project. Do not recreate them here; import them when Subs takes over.
+- Stripe is not managed here. The API sets each price when someone pays. The products that the older
+  `cc-demo` project made in the club's Stripe account are not used by Subs: do not import, recreate
+  or delete them.
