@@ -61,8 +61,14 @@ export CLOUDSDK_CORE_DISABLE_PROMPTS=1
 
 project_exists() { gcloud projects describe "$project" >/dev/null 2>&1; }
 
+# Stops if Google does not answer. Taking that for "not linked" would list, and could make, a change
+# to the billing of a working project.
 billing_linked() {
-  [[ "$(gcloud billing projects describe "$project" --format='value(billingEnabled)' 2>/dev/null)" == "True" ]]
+  local enabled
+  project_exists || return 1
+  enabled="$(gcloud billing projects describe "$project" --format='value(billingEnabled)')" ||
+    die "could not read the billing of $project, so nothing more was changed. Run this again"
+  [[ "$enabled" == "True" ]]
 }
 
 service_enabled() {
@@ -113,10 +119,19 @@ create_project() {
     die "could not create the project. IDs are unique across Google, so try another one"
 }
 
-link_billing() { gcloud billing projects link "$project" --billing-account="$billing"; }
+link_billing() {
+  [[ -n "$billing" ]] || die "no billing account to link. Run again with: $0 $project <billing-account-id>"
+  gcloud billing projects link "$project" --billing-account="$billing"
+}
 
 set_lifecycle() {
-  gcloud storage buckets update "gs://$1" --lifecycle-file=<(printf '{"lifecycle":%s}' "$(lifecycle_rules)")
+  local file status=0
+  # A real file, because gcloud cannot read one from a pipe.
+  file="$(mktemp)"
+  printf '{"lifecycle":%s}\n' "$(lifecycle_rules)" >"$file"
+  gcloud storage buckets update "gs://$1" --lifecycle-file="$file" || status=$?
+  rm -f "$file"
+  return "$status"
 }
 
 # provider_command <create-oidc|update-oidc>
